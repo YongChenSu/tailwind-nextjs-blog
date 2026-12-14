@@ -26,18 +26,20 @@ GoodJob 前台的技術組合是 **Razzle + Express + React + Redux**。Razzle �
 瀏覽器送出 HTTP 請求  GET /
       │
       ▼
-┌──────────── Express（src/server.js）────────────┐
-│ 1. 由上到下比對規則                              │
-│    ├─ 找到靜態檔？  → Express.static 直接回傳    │
-│    ├─ POST /graphql？→ 轉發給後端                │
-│    └─ 其他頁面      → server.get('/*') 接手      │
-│ 2. 建立這次請求專用的 store 與 history           │
-│ 3. 比對路由，找出頁面元件                        │
-│ 4. 執行元件的 fetchData，等資料抓完              │
-│ 5. renderToString：產出 HTML，寫入 Redux 狀態    │
-│ 6. 處理轉址與狀態碼                              │
-│ 7. res.send 回傳完整 HTML                        │
-└──────────────────────────────────────────────────┘
+┌─ Express（src/server.js）
+│
+│ 1. 由上到下比對規則
+│    ├─ 找到靜態檔？ → Express.static 直接回傳
+│    ├─ POST /graphql？ → 轉發給後端
+│    └─ 其他頁面 → server.get('/*') 接手
+│ 2. 建立這次請求專用的 store 與 history
+│ 3. 比對路由，找出頁面元件
+│ 4. 執行元件的 fetchData，等資料抓完
+│ 5. renderToString：產出 HTML，寫入 Redux 狀態
+│ 6. 處理轉址與狀態碼
+│ 7. res.send 回傳完整 HTML
+│
+└─────────
       │
       ▼
 瀏覽器畫出畫面 → 下載 JS → 用 window.__data 建立 store → hydration → 頁面可互動
