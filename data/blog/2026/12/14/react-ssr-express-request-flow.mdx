@@ -1,0 +1,284 @@
+---
+title: '從打開網頁到畫面出現：拆解一個 React SSR 專案的 Express 請求流程'
+date: '2026-12-14'
+tags: [ssr, express, react, web-performance, cls]
+draft: false
+summary: '以開源專案 GoodJob 為例，從瀏覽器送出請求開始，一路追到 Express 比對規則、建立每個請求專屬的 store、執行 fetchData、renderToString、處理狀態碼與 hydration，並說明如何用 server 端預取改善 CLS，最後對照 Nuxt 與 Next.js 的對應 API。'
+authors: ['YongChen']
+---
+
+# 從打開網頁到畫面出現：拆解一個 React SSR 專案的 Express 請求流程
+
+前端工程師平常寫的是元件、狀態和樣式，但只要專案有做 SSR（Server-Side Rendering），背後就一定有一支 Node.js server 在跑。這支 server 到底做了什麼？「server 接住頁面請求」又是什麼意思？
+
+這篇文章以我參與的開源專案 [GoodJob 職場透明化運動](https://github.com/goodjoblife/GoodJobShare) 為例，從使用者打開網頁的那一刻開始，一路追到畫面出現，把整個流程拆開來看。
+
+GoodJob 前台的技術組合是 **Razzle + Express + React + Redux**。Razzle 負責打包，Express 是 SSR 用的 Node server，相關程式都在 `src/server.js`。
+
+> 註：本文的程式碼節錄自 GoodJobShare 的 `master` 分支，為了閱讀方便有省略部分內容。
+
+## 先看全貌
+
+```text
+使用者輸入網址
+      │
+      ▼
+瀏覽器送出 HTTP 請求  GET /
+      │
+      ▼
+┌─ Express（src/server.js）
+│
+│ 1. 由上到下比對規則
+│    ├─ 找到靜態檔？ → Express.static 直接回傳
+│    ├─ POST /graphql？ → 轉發給後端
+│    └─ 其他頁面 → server.get('/*') 接手
+│ 2. 建立這次請求專用的 store 與 history
+│ 3. 比對路由，找出頁面元件
+│ 4. 執行元件的 fetchData，等資料抓完
+│ 5. renderToString：產出 HTML，寫入 Redux 狀態
+│ 6. 處理轉址與狀態碼
+│ 7. res.send 回傳完整 HTML
+│
+└─────────
+      │
+      ▼
+瀏覽器畫出畫面 → 下載 JS → 用 window.__data 建立 store → hydration → 頁面可互動
+```
+
+接下來一步一步看。
+
+## 第 1 步：使用者打開網頁，瀏覽器送出請求
+
+使用者在網址列輸入 `https://www.goodjob.life/`，或是從 Google 搜尋結果點進來。瀏覽器會送出一個 HTTP 請求，內容大概是：
+
+```http
+GET / HTTP/1.1
+Host: www.goodjob.life
+```
+
+意思是「請給我 `/` 這個網址的頁面」。這個請求經過網路，最後抵達 GoodJob 的機器，由 Node.js 跑的 Express server 收到。
+
+## 第 2 步：Express 比對規則，決定誰來回應
+
+Express 依註冊順序檢查 middleware 和路由。符合條件的處理函式可以直接回應，也可以呼叫 `next()`，讓 Express 繼續往下找。
+
+`src/server.js` 裡依序註冊了幾條規則：
+
+```js
+// 規則 A：靜態檔案（JS、CSS、圖片）
+server.use(Express.static(process.env.RAZZLE_PUBLIC_DIR, { maxAge: '14d' }))
+
+// 規則 B：本機開發用的 GraphQL 轉發
+server.post('/graphql' /* 轉發給後端 API */)
+
+// 規則 C：所有頁面請求
+server.get(
+  '/*',
+  wrap(async (req, res) => {
+    // SSR 的主要流程
+  })
+)
+```
+
+- 請求 `/logo.png` 這類靜態檔時，**規則 A** 找到檔案就直接回傳，並帶上 14 天的快取設定。找不到檔案時，`express.static` 預設會呼叫 `next()`。
+- 啟用本機代理時，`POST /graphql` 會由**規則 B** 轉發給後端。
+- 未被前面的規則處理的 GET 請求，例如 `/`、`/companies/xxx`，會落到**規則 C**。所以即使請求的是 `/logo.png`，檔案不存在時也可能走到這裡。
+
+這裡用的是 Express 4 的 `server.get('/*', ...)`。Express 5 的萬用字元必須命名，要連根路徑 `/` 一起匹配，寫法是 `server.get('/{*splat}', ...)`。
+
+## 第 3 步：為這次請求建立專屬環境
+
+```js
+const history = createHistory({ initialEntries: [req.originalUrl] })
+const location = history.location
+const store = configureStore({}, history)
+```
+
+每一個請求進來，都會建立：
+
+- 一個**全新的 Redux store**
+- 一個停在目前網址的 **router history**
+
+為什麼不共用一個 store？因為 server 同時在服務很多使用者。如果共用，A 使用者的資料就可能出現在 B 使用者的頁面上。在瀏覽器裡一個分頁只有一個使用者，不用擔心這件事；但在 server 上，**每個請求都要互相隔離**。
+
+## 第 4 步：比對路由，找出要渲染的頁面元件
+
+```js
+const matchedRoutes = matchRoutes(location.pathname, rootRoutes)
+
+if (matchedRoutes) {
+  const { match, route: matchRoute } = matchedRoutes
+  const component = matchRoute.component
+  // ...
+}
+```
+
+這裡拿網址去比對 React Router 的路由表。例如 `/` 會對應到首頁的 `LandingPage` 元件。
+
+注意這裡有**兩層路由**：
+
+1. **Express 的路由**（第 2 步）：決定「這是不是一個頁面請求」。
+2. **React Router 的路由**（這一步）：決定「這是哪一個頁面」。
+
+## 第 5 步：先把資料抓好
+
+```js
+if (component && component.fetchData) {
+  await component.fetchData({ match, location, history, store })
+}
+```
+
+如果頁面元件身上有 `fetchData` 這個靜態方法，server 就會在這裡**等它把資料抓完**，結果存進第 3 步建立的 store。
+
+下一步的 `renderToString` 會同步產出 HTML，只能用渲染當下已有的資料。若元件開始渲染時 API 請求還沒完成，這次輸出的 HTML 就會缺少那份資料。GoodJob 因此先 `await fetchData`，等資料存進 Redux store 再開始渲染。
+
+以首頁為例，`LandingPage.fetchData` 長這樣：
+
+```js
+LandingPage.fetchData = ({ store: { dispatch } }) => {
+  return Promise.all([
+    dispatch(queryPopularExperiences()),
+    dispatch(queryMenuIfUnfetched()),
+    dispatch(queryPopularCompanyAverageSalary()),
+    dispatch(queryPopularJobTitleSalaryDistribution()),
+  ])
+}
+```
+
+各個 `dispatch(...)` 依序執行，會在被呼叫時啟動各自的工作，因此需要發出的 API 請求可以並行。`Promise.all` 負責等待這些呼叫回傳的 Promise，全部成功後才進入下一步。只要其中一個 Promise 被拒絕（reject），`Promise.all` 回傳的 Promise 就會立即被拒絕。若錯誤一路傳到路由處理函式，GoodJob 的 `wrap` 會把它交給 Express 的錯誤處理流程，這次請求也就無法照常渲染頁面。
+
+## 第 6 步：在 server 上把 React 轉成 HTML 字串
+
+```jsx
+const finalComponent = (
+  <Provider store={store}>
+    <StaticRouter location={location} context={context}>
+      <Root />
+    </StaticRouter>
+  </Provider>
+)
+
+const html = ReactDOMServer.renderToString(
+  <Html assets={assets} component={finalComponent} store={store} />
+)
+```
+
+這段做了兩件事：
+
+1. **組出完整的 React 樹**：用 `Provider` 接上已經裝好資料的 store，用 `StaticRouter` 告訴 React Router 現在的網址。`StaticRouter` 是給 server 用的 router，它不會監聽網址變化，因為 server 上沒有網址列可以監聽。
+2. **`renderToString`**：在 server 上執行一次 React，輸出成一大串 HTML 文字。外層的 `Html` 元件負責組出 `<html>`、`<head>`、`<body>`，並放入 JS、CSS 的引用。
+
+因為第 5 步資料已經在 store 裡了，伺服器渲染出的 HTML 已經包含頁面內容。`Html` 還會用 `serialize-javascript` 將 `store.getState()` 序列化，在 client 的 JS 檔之前插入一段 `<script>`，把這份狀態設為 `window.__data`。這樣瀏覽器收到的 HTML 同時帶有可以先畫出的內容，以及 React 接手時需要的初始資料。
+
+## 第 7 步：處理轉址和狀態碼
+
+```js
+if (context.url) {
+  if (context.status === 301) {
+    res.redirect(301, context.url)
+    return
+  }
+  res.redirect(context.url)
+  return
+}
+
+if (context.status) {
+  res.status(context.status)
+}
+```
+
+渲染到 `<Redirect>` 時，React Router 的 `StaticRouter` 會把目的地寫進 `context.url`。HTTP 狀態碼則由專案的路由元件透過 `staticContext` 設定，例如找不到頁面時寫入 `404`。Express 讀到 `context.url` 就回傳轉址，指定 `301` 時回傳 `301`，其餘情況使用 `res.redirect()` 預設的 `302`。沒有轉址時，Express 會用 `res.status()` 套用元件寫入的狀態碼，再送出頁面。
+
+對搜尋引擎來說，HTTP `404` 明確表示頁面不存在。如果 HTTP 回傳 `200`，畫面卻顯示「找不到頁面」，Google 可能依內容把它判定為 soft 404。
+
+## 第 8 步：把 HTML 送回瀏覽器
+
+```js
+res.send(`<!doctype html>\n${html}`)
+```
+
+瀏覽器收到的 HTML 已包含頁面內容。Googlebot 會執行 JavaScript，但這一步會進入渲染佇列。SSR 讓 Googlebot 在抓取 HTML 時就能讀到裡面的內容，也讓只讀 HTML 的爬蟲可以取得資訊，例如社群平台產生連結預覽時讀取的標題與描述。
+
+## 第 9 步：瀏覽器接手，hydration
+
+瀏覽器執行打包好的 JS 時，GoodJob 的 `client.js` 先讀取 `window.__data`，將它作為初始狀態傳給 `configureStore`，建立瀏覽器端的 Redux store。接著，程式把這個 store 交給 `Provider`，再呼叫 `hydrate()` 接手頁面上既有的 `#root`。
+
+這個過程叫 **hydration**（注水）。React 首次在 client 端渲染時，會用同一份初始資料產生與 server HTML 一致的內容，並接上事件處理，讓按鈕和表單可以互動。如果首屏依賴的資料沒傳到 client，初次渲染就可能和 server 送出的 HTML 對不上。
+
+在 GoodJob，瀏覽器向 server 請求整份 HTML，而且該請求抵達 `server.get('/*')` 時，才會跑這裡的 SSR 流程。從外部連結進站、在新分頁開啟網址或重新整理，都可能觸發這個流程。React Router 接手後的站內切換由瀏覽器處理，頁面需要的資料可以在 client 端補抓。
+
+## 實際案例：用 server 端預取改善 CLS
+
+理解這個流程之後，就能解釋我在 GoodJob 做的一個效能優化（[PR #1851](https://github.com/goodjoblife/GoodJobShare/pull/1851)）。
+
+**問題**：首頁有兩個薪資統計區塊，原本只在瀏覽器端抓資料。流程是這樣的：
+
+1. server 回傳的 HTML 裡，這兩個區塊是空的
+2. 瀏覽器先把畫面畫出來
+3. JS 執行後才去打 API
+4. 資料回來，區塊突然長高，**把下方內容往下推**
+
+第 4 步的版面跳動，就是 Core Web Vitals 裡的 **CLS（Cumulative Layout Shift，累計版面配置位移）**。
+
+**解法**：把這兩個資料的 dispatch 加進 `LandingPage.fetchData`，也就是上面第 5 步看到的最後兩行：
+
+```js
+dispatch(queryPopularCompanyAverageSalary()),
+dispatch(queryPopularJobTitleSalaryDistribution()),
+```
+
+預取成功後，第 8 步送出的 HTML 已經有薪資內容，兩個區塊在首次繪製時就占好空間。第 9 步用 `window.__data` 建立的 client store 也帶著這份薪資資料，所以 hydration 時能畫出相同的內容。首頁的 `useEffect` 只會在對應資料尚未抓取時發出請求，因此這次載入可以省下重複請求，也避開區塊從空白變成有內容、把下方內容推開的那次位移。
+
+代價是 server 得等這兩支 API 回來，才能渲染並送出 HTML。如果它們拉長了整批預取的等待時間，瀏覽器就會更晚收到回應的第一個位元組（TTFB），也可能讓首次內容繪製（FCP）和最大內容繪製（LCP）變慢。如果這些區塊可以稍後再顯示，也可以維持由瀏覽器抓資料，先用骨架畫面（skeleton）或 `min-height` 預留足夠的高度，減少內容載入時的位移。
+
+同一個 PR 裡也順手做了幾件和 LCP、CLS 有關的調整：
+
+- 首頁主視覺原本是 CSS `background-image`，改成 `<img>` 並加上 `<link rel="preload" fetchpriority="high">`，讓瀏覽器更早發現並下載 LCP 圖片。
+- 主視覺從 PNG 轉成 WebP，檔案從 55.9 KB 降到 26.7 KB。
+- Footer 的圖片補上 `width`、`height` 屬性，讓瀏覽器在圖片載入前就先保留空間。
+
+## 換成 Nuxt 或 Next.js 會怎樣？
+
+GoodJob 的 SSR 是「手動組裝」的，每一步都看得到。現代框架把同一套流程包成了慣例：
+
+| 流程               | GoodJob（Razzle + Express）           | Nuxt 3                       | Next.js（App Router）                             |
+| ------------------ | ------------------------------------- | ---------------------------- | ------------------------------------------------- |
+| Node server        | 自己寫的 Express                      | Nitro（底層是 h3）           | Next.js 內建 server                               |
+| 接住頁面請求並渲染 | `server.get('/*')` + `renderToString` | 框架內建                     | 框架內建                                          |
+| 頁面資料預取       | 元件的 `fetchData`                    | `useAsyncData` / `useFetch`  | async Server Component 裡 `await fetch()`         |
+| 轉址與狀態碼       | `res.redirect` / `res.status`         | `navigateTo` / `createError` | `redirect()` / `notFound()`                       |
+| `<head>` 與 SEO    | `react-helmet`                        | `useHead` / `useSeoMeta`     | Metadata API                                      |
+| LCP 圖片 preload   | 手動加 `<link rel="preload">`         | `<NuxtImg preload>`          | `next/image` 的 `priority`（16 起改為 `preload`） |
+
+框架讓這些事變成一個 API 或一個屬性，但底層做的事情是一樣的。看懂手動版的流程，再去用框架，就會知道每個 API 背後在解決什麼問題。
+
+## 總結
+
+一個 SSR 頁面請求的完整旅程：
+
+1. 瀏覽器送出 `GET` 請求
+2. Express 由上到下比對規則，頁面請求交給 `server.get('/*')`
+3. 為這次請求建立專屬的 store 和 history
+4. React Router 比對路由，找出頁面元件
+5. 執行 `fetchData`，等資料抓完
+6. `renderToString` 把 React 轉成 HTML，`Html` 將 Redux 狀態寫入 `window.__data`
+7. 處理轉址與狀態碼
+8. 回傳完整 HTML
+9. 瀏覽器用 `window.__data` 建立 Redux store，再呼叫 `hydrate()` 讓頁面可以互動
+
+下次在 Nuxt 寫 `useAsyncData`，或在 Next.js 寫 async Server Component 時，可以想想它對應到這九步裡的哪一步。
+
+## 參考資料
+
+- [GoodJobShare（GitHub）](https://github.com/goodjoblife/GoodJobShare)
+- [GoodJobShare PR #1851](https://github.com/goodjoblife/GoodJobShare/pull/1851)
+- [Express：Routing](https://expressjs.com/en/guide/routing.html)
+- [Express 4：`express.static`](https://expressjs.com/en/4x/api/express/#express.static)
+- [Express 5：路由匹配語法的變更](https://expressjs.com/en/guide/migrating-5/#path-syntax)
+- [Google Search Central：JavaScript SEO 基礎](https://developers.google.com/search/docs/crawling-indexing/javascript/javascript-seo-basics)
+- [Google Search Central：soft 404](https://developers.google.com/search/docs/crawling-indexing/troubleshoot-crawling-errors#soft-404-errors)
+- [React：renderToString](https://react.dev/reference/react-dom/server/renderToString)
+- [React：hydrateRoot](https://react.dev/reference/react-dom/client/hydrateRoot)
+- [web.dev：Cumulative Layout Shift (CLS)](https://web.dev/articles/cls)
+- [Nuxt：Data Fetching](https://nuxt.com/docs/getting-started/data-fetching)
+- [Next.js：Image Component](https://nextjs.org/docs/app/api-reference/components/image)
